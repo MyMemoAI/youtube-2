@@ -15,6 +15,15 @@ bun test
 
 open http://localhost:3000
 
+## Which caption track is used
+
+When yt-dlp names the video's language and the video lists a track in that
+language, only tracks in that language are tried: a manual one first, then
+the original-speech auto track (`<lang>-orig`). Tracks in other languages,
+such as the speech of an auto-dubbed audio track (`ar-orig` on a dubbed
+English video) or creator-uploaded translations, are tried only when the
+video has no track in its own language or its language is unknown.
+
 ## Videos without captions
 
 When a video lists no caption track in any language, or every track tried
