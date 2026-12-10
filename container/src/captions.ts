@@ -123,10 +123,42 @@ function findMatchingLang(langs: string[], target: string): string | undefined {
 	return langs.find((l) => l === base && !l.endsWith("-orig"));
 }
 
-// Select available languages in priority order (best first)
+// The spoken language a caption key stands for, as a base code: "en-US" ->
+// "en", "ar-orig" -> "ar", "pt-BR-orig" -> "pt".
+export function spokenBaseLang(lang: string): string {
+	const spoken = lang.endsWith(ORIG_SUFFIX)
+		? lang.slice(0, -ORIG_SUFFIX.length)
+		: lang;
+	return baseLangCode(spoken);
+}
+
+// Select available languages in priority order (best first).
+//
+// When yt-dlp names the video's language and it lists at least one track in
+// that language, only those tracks are returned. The caller tries the first
+// two and treats a missing track as a reason to try the next one, so any
+// other track on the list could become the transcript. On an auto-dubbed
+// English video the next "-orig" key after "en-orig" was "ar-orig": the
+// speech recognised in the Arabic dub. Whenever "en-orig" came back missing,
+// empty or rate-limited, the video was saved with an Arabic transcript, and a
+// member whose summaries keep the source language got an Arabic summary
+// (FB-2026-0030). A manual track in another language (creator-uploaded
+// translations) used to outrank the original-speech auto track the same way.
+// Without a track in the video's language, or without a known language, the
+// order is unchanged.
 export function selectLanguagePriorities(
 	info: SubtitleInfo,
 ): SelectedLanguage[] {
+	const ranked = rankAllLanguages(info);
+	const originalLang = info.language;
+	if (!originalLang) return ranked;
+	const base = baseLangCode(originalLang);
+	const sameLanguage = ranked.filter((p) => spokenBaseLang(p.lang) === base);
+	return sameLanguage.length > 0 ? sameLanguage : ranked;
+}
+
+// Every listed track in priority order (best first), any language.
+function rankAllLanguages(info: SubtitleInfo): SelectedLanguage[] {
 	const { language: originalLang, subtitles, automatic_captions } = info;
 
 	// Filter out non-language entries like "live_chat" that YouTube returns for live streams
