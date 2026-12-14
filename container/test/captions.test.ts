@@ -4,6 +4,7 @@ import {
 	parseVTT,
 	pickSubtitleFile,
 	selectLanguagePriorities,
+	spokenBaseLang,
 	subtitleFileLang,
 	subtitleLangAliases,
 } from "../src/captions";
@@ -85,9 +86,66 @@ describe("selectLanguagePriorities", () => {
 			subtitles: {},
 			automatic_captions: listing(["ar-orig", "en", "en-orig", "fr-orig"]),
 		});
-		expect(priorities.slice(0, 2)).toEqual([
+		expect(priorities).toEqual([
 			{ lang: "en-orig", isManual: false },
-			{ lang: "ar-orig", isManual: false },
+			{ lang: "en", isManual: false },
+		]);
+	});
+
+	test("a dubbed track is never the fallback for the video's own language (FB-2026-0030)", () => {
+		// en-orig missing or rate-limited used to fall through to ar-orig,
+		// the speech of the Arabic dub, and save an Arabic transcript.
+		const priorities = selectLanguagePriorities({
+			language: "en-US",
+			subtitles: {},
+			automatic_captions: listing(["ar-orig", "en-orig", "fr-orig"]),
+		});
+		expect(priorities).toEqual([{ lang: "en-orig", isManual: false }]);
+	});
+
+	test("original-speech auto track outranks a manual track in another language", () => {
+		const priorities = selectLanguagePriorities({
+			language: "en-US",
+			subtitles: listing(["ar"]),
+			automatic_captions: listing(["ar-orig", "en", "en-orig"]),
+		});
+		expect(priorities.map((p) => p.lang)).toEqual(["en-orig", "en"]);
+		expect(priorities.some((p) => spokenBaseLang(p.lang) === "ar")).toBe(false);
+	});
+
+	test("manual track in the video's language still comes first", () => {
+		const priorities = selectLanguagePriorities({
+			language: "es",
+			subtitles: listing(["en", "es"]),
+			automatic_captions: listing(["es-orig", "en"]),
+		});
+		expect(priorities).toEqual([
+			{ lang: "es", isManual: true },
+			{ lang: "es-orig", isManual: false },
+		]);
+	});
+
+	test("without a track in the video's language every track stays on the list", () => {
+		const priorities = selectLanguagePriorities({
+			language: "sw",
+			subtitles: listing(["en"]),
+			automatic_captions: listing(["fr-orig"]),
+		});
+		expect(priorities).toEqual([
+			{ lang: "en", isManual: true },
+			{ lang: "fr-orig", isManual: false },
+		]);
+	});
+
+	test("unknown video language keeps the full order", () => {
+		const priorities = selectLanguagePriorities({
+			language: null,
+			subtitles: listing(["ar"]),
+			automatic_captions: listing(["en-orig"]),
+		});
+		expect(priorities).toEqual([
+			{ lang: "ar", isManual: true },
+			{ lang: "en-orig", isManual: false },
 		]);
 	});
 
