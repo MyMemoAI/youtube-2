@@ -8,7 +8,8 @@ To run:
 bun run dev
 ```
 
-To test (pure caption helpers in `src/captions.ts`):
+To test (caption helpers, yt-dlp errors, and the caption download with a
+stand-in for yt-dlp):
 ```sh
 bun test
 ```
@@ -23,6 +24,11 @@ the original-speech auto track (`<lang>-orig`). Tracks in other languages,
 such as the speech of an auto-dubbed audio track (`ar-orig` on a dubbed
 English video) or creator-uploaded translations, are tried only when the
 video has no track in its own language or its language is unknown.
+
+The track is then read from the address yt-dlp already listed for it
+(`src/download.ts`), which takes about a second. Only if that fails is the
+video opened a second time (5-20 s, and one more chance of YouTube's bot
+check); that run decides the answer.
 
 ## Videos without captions
 

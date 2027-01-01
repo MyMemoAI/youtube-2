@@ -4,12 +4,11 @@ import {
 	baseLangCode,
 	findOriginalAutoLang,
 	ORIG_SUFFIX,
-	parseVTT,
-	pickSubtitleFile,
 	type SubtitleInfo,
 	selectLanguagePriorities,
 	subtitleLangAliases,
 } from "./captions";
+import { type Caption, fetchCaption } from "./download";
 import { parseYtDlpError, TranscriptError } from "./errors";
 
 const app = new Hono();
@@ -68,6 +67,8 @@ interface VideoInfo extends SubtitleInfo {
 	metadata: VideoMetadata;
 	duration: number | null;
 	liveStatus: string | null;
+	// yt-dlp's whole JSON for the video, which the caption download reads
+	listing: string;
 }
 
 interface TranscriptResult {
@@ -154,14 +155,12 @@ function extractVideoId(url: string): string | null {
 
 // Fetch subtitle availability *and* video metadata in a single yt-dlp
 // invocation. Each invocation is an independent extraction (and therefore an
-// independent chance of being bot-checked or rate-limited), so the previously
-// separate `getAvailableSubtitles` and `getVideoMetadata` calls are merged into
-// one `--print` template.
+// independent chance of being bot-checked or rate-limited), so everything is
+// read at once, and the caption download reuses it (see fetchCaption).
 async function getVideoInfo(url: string): Promise<VideoInfo> {
-	const result =
-		await $`${YT_DLP} ${YT_DLP_COMMON_ARGS} --print ${"%(.{language,subtitles,automatic_captions,description,view_count,uploader,duration,live_status})#j"} ${url}`
-			.nothrow()
-			.quiet();
+	const result = await $`${YT_DLP} ${YT_DLP_COMMON_ARGS} --dump-json ${url}`
+		.nothrow()
+		.quiet();
 
 	if (result.exitCode !== 0) {
 		throw parseYtDlpError(result.stderr.toString());
@@ -181,6 +180,7 @@ async function getVideoInfo(url: string): Promise<VideoInfo> {
 		},
 		duration: typeof data.duration === "number" ? data.duration : null,
 		liveStatus: data.live_status ?? null,
+		listing: output,
 	};
 }
 
@@ -199,57 +199,19 @@ async function withTimeout<T>(
 	return Promise.race([promise, timeout]);
 }
 
-// Download one caption track and parse it. `aliases` are the `--sub-lang`
-// regexes for that track, best first (see subtitleLangAliases). Throws
-// NO_SUBTITLES with `missingMessage` when yt-dlp wrote no matching file (it
-// exits 0 when the requested language is not in its listing), and
-// "Transcript is empty" when the file held no text.
-async function downloadCaption(
+// Download one caption track and parse it, from the listing when it has it.
+function downloadCaption(
 	url: string,
 	videoId: string,
 	aliases: string[],
 	missingMessage: string,
+	listing: string,
 	autoOnly = false,
-): Promise<{ transcript: string; lang: string }> {
-	const outputDir = `/tmp/subs/${videoId}_${Date.now()}`;
-	await $`mkdir -p ${outputDir}`;
-	const writeFlags = autoOnly
-		? ["--write-auto-sub"]
-		: ["--write-sub", "--write-auto-sub"];
-
-	try {
-		const result =
-			await $`${YT_DLP} ${YT_DLP_COMMON_ARGS} ${writeFlags} --sub-lang ${aliases.join(",")} --sub-format vtt -o ${`${outputDir}/%(id)s`} ${url}`
-				.nothrow()
-				.quiet();
-
-		if (result.exitCode !== 0) {
-			const stderr = result.stderr.toString();
-			throw parseYtDlpError(stderr);
-		}
-
-		const files: string[] = [];
-		for await (const file of new Bun.Glob("*.vtt").scan(outputDir)) {
-			files.push(file);
-		}
-		const picked = pickSubtitleFile(files, videoId, aliases);
-		if (!picked) {
-			throw new TranscriptError(missingMessage, "NO_SUBTITLES", 404);
-		}
-
-		const subtitleContent = await Bun.file(
-			`${outputDir}/${picked.file}`,
-		).text();
-		const transcript = parseVTT(subtitleContent);
-
-		if (!transcript.trim()) {
-			throw new TranscriptError("Transcript is empty", "NO_SUBTITLES", 404);
-		}
-
-		return { transcript, lang: picked.lang };
-	} finally {
-		await $`rm -rf ${outputDir}`.nothrow();
-	}
+): Promise<Caption> {
+	return fetchCaption(
+		{ bin: YT_DLP, args: YT_DLP_COMMON_ARGS },
+		{ url, videoId, aliases, missingMessage, listing, autoOnly },
+	);
 }
 
 // yt-dlp writes manual and automatic captions under the same name, so only
@@ -263,6 +225,7 @@ async function tryDownloadSubtitle(
 	url: string,
 	videoId: string,
 	targetLang: string,
+	listing: string,
 ): Promise<{
 	transcript: string;
 	subtitleType: "manual" | "auto";
@@ -272,6 +235,7 @@ async function tryDownloadSubtitle(
 		videoId,
 		subtitleLangAliases(targetLang),
 		`No subtitles available for language: ${targetLang}`,
+		listing,
 	);
 	return { transcript, subtitleType: subtitleTypeOf(lang) };
 }
@@ -281,6 +245,7 @@ async function tryDownloadOriginalSubtitle(
 	url: string,
 	videoId: string,
 	subLang: string,
+	listing: string,
 ): Promise<{
 	transcript: string;
 	subtitleType: "manual" | "auto";
@@ -291,6 +256,7 @@ async function tryDownloadOriginalSubtitle(
 		videoId,
 		subtitleLangAliases(subLang),
 		"No auto-generated subtitles available",
+		listing,
 		true,
 	);
 	return {
@@ -301,9 +267,10 @@ async function tryDownloadOriginalSubtitle(
 }
 
 // Caption tracks tried in priority order before the original-language
-// fallback. Each try is one yt-dlp run (typically 5-20 s); together with the
-// listing and the fallback that is at most 4 runs, all inside the 90 s
-// caption budget of the /transcript handler.
+// fallback. Each try reads the track from the listing (about a second) and,
+// only if that fails, opens the video again (typically 5-20 s); together with
+// the listing and the fallback the video is opened at most 4 times, all inside
+// the 90 s caption budget of the /transcript handler.
 const MAX_CAPTION_ATTEMPTS = 2;
 
 // Download and parse transcript
@@ -322,7 +289,7 @@ async function downloadAndParseTranscript(
 
 	// Single yt-dlp invocation for both subtitle availability and video metadata.
 	const subtitleInfo = await getVideoInfo(url);
-	const { metadata } = subtitleInfo;
+	const { metadata, listing } = subtitleInfo;
 
 	// When a specific language is requested, try it directly (no fallback)
 	if (lang && lang !== "auto") {
@@ -330,6 +297,7 @@ async function downloadAndParseTranscript(
 			url,
 			videoId,
 			lang,
+			listing,
 		);
 		return {
 			transcript,
@@ -370,6 +338,7 @@ async function downloadAndParseTranscript(
 				url,
 				videoId,
 				selected.lang,
+				listing,
 			);
 			return {
 				transcript,
@@ -418,6 +387,7 @@ async function downloadAndParseTranscript(
 				url,
 				videoId,
 				originalSubLang,
+				listing,
 			);
 			return {
 				transcript: result.transcript,
